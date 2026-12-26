@@ -36,7 +36,7 @@ import { PackYuvPlanar } from "../yuv/PackYuvPlanar";
 import { webgpuDeviceOf } from "../webgpuDevice";
 import { loadFontsIntoFaceSet, syncFaces } from "../fonts/loadFontsIntoFaceSet";
 import { initEval } from "@/eval";
-import { MotifFrameInbox, closeMotifPacket } from "./motifStream";
+import { MotifFrameInbox, MotifCarry } from "./motifStream";
 import { paceSystemTicker } from "../pixiSystemTicker";
 import { SinkFrameStream } from "./sinkFrameStream";
 import { cannotDraw, cannotDrawMessage, capabilityOf, drawNeeds, rendererNameOf } from "../rendererCapability";
@@ -58,6 +58,7 @@ function post(ev: ExportEvent, transfer: Transferable[] = []): void {
 let cancelled = false;
 let cancelDecode: (() => void) | null = null;
 const motifInbox = new MotifFrameInbox();
+const motifCarry = new MotifCarry();
 /// Resolver for the in-flight `chunk` write. WritableStream serializes writes,
 /// so at most one is pending at a time.
 let pendingChunkAck: (() => void) | null = null;
@@ -391,6 +392,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
   const totals = {
     decodeMs: 0,
     waitMs: 0,
+    motifWaitMs: 0,
     compositeMs: 0,
     captureMs: 0,
     encodeMs: 0,
@@ -525,6 +527,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
       let encodeMs = 0;
       let queueWaitMs = 0;
       let waitMs = 0;
+      let motifWaitMs = 0;
       for (let i = chunkStart; i < chunkEnd; i++) {
         if (cancelled) {
           return;
@@ -548,10 +551,13 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
 
         const motifWaitT0 = performance.now();
         const motifPacket = req.motifStream ? await motifInbox.take(i) : null;
-        if (motifPacket) compositor.setMotifFrames(motifPacket.frames);
-        waitMs += performance.now() - motifWaitT0;
+        if (motifPacket) motifWaitMs += performance.now() - motifWaitT0;
         const compT0 = performance.now();
         try {
+          if (motifPacket) {
+            motifCarry.bind(motifPacket);
+            compositor.setMotifFrames(motifPacket.frames);
+          }
           compositor.setAnchorTime(tUs);
           compositor.compositeFrame(tUs);
 
@@ -623,7 +629,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
         } finally {
           if (motifPacket) {
             compositor.setMotifFrames({});
-            closeMotifPacket(motifPacket);
+            motifCarry.release(motifPacket);
             post({ type: "motif:consumed", index: i });
           }
         }
@@ -663,6 +669,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
       totals.encodeMs += encodeMs;
       totals.queueWaitMs += queueWaitMs;
       totals.waitMs += waitMs;
+      totals.motifWaitMs += motifWaitMs;
 
       // 6c. Defensive end-of-chunk evict: anything still sitting in
       // any handle's ring beyond the encoder's last consumed PTS.
@@ -685,7 +692,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
         `[weftcut/export] chunk [${chunkStart}..${chunkEnd}) done — ` +
           `${chunkEnd}/${totalFrames} frames (~${fps} fps wall-clock) | ` +
           `setup=${decodeMs.toFixed(0)}ms ` +
-          `wait=${waitMs.toFixed(0)}ms ` +
+          `motifWait=${motifWaitMs.toFixed(0)}ms wait=${waitMs.toFixed(0)}ms ` +
           `(${(waitMs / nFrames).toFixed(1)}ms/f) ` +
           `composite=${compositeMs.toFixed(0)}ms ` +
           `(${(compositeMs / nFrames).toFixed(1)}ms/f) ` +
@@ -715,6 +722,8 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
         `(${overallFps.toFixed(1)} fps wall-clock)\n` +
         `  setup       ${totals.decodeMs.toFixed(0).padStart(7)}ms  (${pct(totals.decodeMs)}%)  ` +
         `← source readiness + scheduling\n` +
+        `  motifWait   ${totals.motifWaitMs.toFixed(0).padStart(7)}ms  (${pct(totals.motifWaitMs)}%)  ` +
+        `${(totals.motifWaitMs / totalFrames).toFixed(2)} ms/frame  ← awaiting Motif output\n` +
         `  wait        ${totals.waitMs.toFixed(0).padStart(7)}ms  (${pct(totals.waitMs)}%)  ` +
         `${(totals.waitMs / totalFrames).toFixed(2)} ms/frame  ← awaiting decoder output\n` +
         `  composite   ${totals.compositeMs.toFixed(0).padStart(7)}ms  (${pct(totals.compositeMs)}%)  ` +
@@ -749,6 +758,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
         nativeHandles,
         decodeMs: Math.round(totals.decodeMs),
         waitMs: Math.round(totals.waitMs),
+        motifWaitMs: Math.round(totals.motifWaitMs),
         queueWaitMs: Math.round(totals.queueWaitMs),
         totalMs: Math.round(totalMs),
         colorDiag,
@@ -758,6 +768,7 @@ async function runExport(req: Extract<ExportRequest, { type: "start" }>) {
 
   } finally {
     cancelDecode = null;
+    motifCarry.dispose();
     motifInbox.dispose();
     cleanup({ encoder, compositor, pool: exportPool, app, pack, compositeRT });
   }

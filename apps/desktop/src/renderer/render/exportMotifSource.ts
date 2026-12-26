@@ -21,6 +21,7 @@ export function planExportMotifFrame(
       spec.sampleLocalUs ?? tInLayerUsForLayerLocalFrame(spec.firstFrame, spec.tStartUs, comp.fps_num, comp.fps_den),
       spec.durationUs, comp.fps_num, comp.fps_den, spec.motif)!;
     return {
+      pixelKey: JSON.stringify([desc.cacheKey, desc.contentFrame]),
       layerId: spec.layerId, frame: spec.firstFrame,
       bytes: desc.renderW * desc.renderH * 4,
       subject: { motif_id: spec.view.motif_id, layer_id: spec.ownLayerId, t_us: t },

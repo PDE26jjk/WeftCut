@@ -1,5 +1,5 @@
 // Ownership spans the reader, postMessage transfer and worker consumption.
-// Credits return only after the worker closes a packet's bitmaps.
+// Retained pixels are budgeted again in the next packet, even on a hit.
 import { RESOURCE_CAPACITY_EXCEEDED } from "../../../shared/resource-policy";
 import { decodeExportFault, type FaultOf } from "../../../shared/exportFault";
 import { ExportFaultError } from "../../../shared/exportFaultError";
@@ -8,6 +8,8 @@ export interface InjectedMotifFrame { frame: number; bitmap: ImageBitmap }
 export type InjectedMotifFrames = readonly ImageBitmap[] | InjectedMotifFrame;
 export interface MotifFramePacket {
   index: number;
+  reuse?: Record<string, number>;
+  retain?: string[];
   frames: Record<string, InjectedMotifFrame>;
 }
 
@@ -22,6 +24,7 @@ export type MotifFrameSubject = Pick<FaultOf<"MotifFrameFailed">, "motif_id" | "
 export interface MotifReadTask {
   layerId: string;
   frame: number;
+  pixelKey?: string;
   bytes: number;
   subject: MotifFrameSubject;
   read(signal: AbortSignal): Promise<ImageBitmap>;
@@ -39,6 +42,8 @@ export class MotifFrameProducer {
   private controller = new AbortController();
   private outstanding = new Map<number, number>();
   private next = 0;
+  private planned: MotifReadTask[] | undefined;
+  private carry = new Set<string>();
   private bytes = 0;
   private pumping = false;
   readonly stats = { peakBytes: 0, framesRead: 0 };
@@ -71,7 +76,7 @@ export class MotifFrameProducer {
       while (!this.controller.signal.aborted && this.next < this.deps.totalFrames &&
         this.outstanding.size < (this.deps.maxFrames ?? 3)) {
         const index = this.next;
-        const tasks = this.deps.plan(index);
+        const tasks = (this.planned ??= this.deps.plan(index));
         // Reserve a second pixel surface for readback / cache persistence too.
         const bytes = tasks.reduce((n, task) => n + task.bytes * 2, 0);
         const limit = this.deps.maxBytes ?? 128 * 1024 * 1024;
@@ -81,7 +86,15 @@ export class MotifFrameProducer {
         this.bytes += bytes;
         this.stats.peakBytes = Math.max(this.stats.peakBytes, this.bytes);
         this.outstanding.set(index, bytes);
-        void this.load(index, tasks);
+        // Only retain pixels charged to the immediately following frame.
+        // Decide in admission order: reads may finish in any order.
+        this.planned = index + 1 < this.deps.totalFrames && tasks.some(t => t.pixelKey)
+          ? this.deps.plan(index + 1) : undefined;
+        const nextKeys = new Map(this.planned?.map(t => [t.layerId, t.pixelKey]));
+        const reuse = this.carry;
+        this.carry = new Set(tasks.filter(t => t.pixelKey && nextKeys.get(t.layerId) === t.pixelKey)
+          .map(t => t.layerId));
+        void this.load(index, tasks, reuse, [...this.carry]);
       }
     } catch (error) {
       this.dispose();
@@ -89,12 +102,17 @@ export class MotifFrameProducer {
     } finally { this.pumping = false; }
   }
 
-  private async load(index: number, tasks: MotifReadTask[]): Promise<void> {
+  private async load(index: number, tasks: MotifReadTask[], reuse: Set<string>, retain: string[]): Promise<void> {
     const packet: MotifFramePacket = { index, frames: {} };
+    if (retain.length) packet.retain = retain;
     let reading: MotifReadTask | null = null;
     try {
       for (const task of tasks) {
         if (this.controller.signal.aborted) break;
+        if (reuse.has(task.layerId)) {
+          (packet.reuse ??= {})[task.layerId] = task.frame;
+          continue;
+        }
         reading = task;
         const bitmap = await task.read(this.controller.signal);
         reading = null;
@@ -110,6 +128,37 @@ export class MotifFrameProducer {
         this.deps.fail(reading ? motifFrameFault(error, reading.subject) : error);
       }
     }
+  }
+}
+
+/** One export, sequential consumption only. A held raster can have a new
+ * layer-local frame number even when the content frame has not advanced. */
+export class MotifCarry {
+  private held = new Map<string, ImageBitmap>();
+
+  bind(packet: MotifFramePacket): void {
+    for (const [id, frame] of Object.entries(packet.reuse ?? {})) {
+      const bitmap = this.held.get(id);
+      if (!bitmap) throw new Error("Missing retained Motif frame: " + id);
+      this.held.delete(id);
+      packet.frames[id] = { frame, bitmap };
+    }
+  }
+
+  release(packet: MotifFramePacket): void {
+    for (const id of packet.retain ?? []) {
+      const entry = packet.frames[id];
+      if (entry) {
+        this.held.set(id, entry.bitmap);
+        delete packet.frames[id];
+      }
+    }
+    closeMotifPacket(packet);
+  }
+
+  dispose(): void {
+    for (const bitmap of this.held.values()) bitmap.close();
+    this.held.clear();
   }
 }
 

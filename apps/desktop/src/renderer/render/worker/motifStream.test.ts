@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MotifFrameProducer, MotifFrameInbox, closeMotifPacket, type MotifFramePacket, type MotifFrameSubject } from "./motifStream";
+import { MotifCarry, MotifFrameProducer, MotifFrameInbox, closeMotifPacket, type MotifFramePacket, type MotifFrameSubject } from "./motifStream";
 import { thrownFault } from "../../../shared/exportFaultError";
 import { decodeExportFault } from "../../../shared/exportFault";
 import { MotifError } from "../../../shared/motifs/errors";
@@ -153,4 +153,51 @@ it("renders in requested order, and rejects waits / closes queued and late packe
   await rejected;
   expect(one.frames.a!.bitmap.close).toHaveBeenCalledOnce();
   expect(late.frames.a!.bitmap.close).toHaveBeenCalledOnce();
+});
+
+describe("Motif output raster lifetime", () => {
+  it("reuses only consecutive equal pixels, with fresh frame indices and ordered consumption", async () => {
+    const keys = ["a", "a", "b", "b", null, "b"];
+    const inbox = new MotifFrameInbox();
+    const carry = new MotifCarry();
+    const read = vi.fn(async () => bitmap());
+    const producer = new MotifFrameProducer({
+      totalFrames: keys.length, maxFrames: 2, maxBytes: 64,
+      plan: index => {
+        const pixelKey = keys[index];
+        return pixelKey ? [{ layerId: "m", pixelKey, frame: index, bytes: 16, subject: SUBJECT, read }] : [];
+      },
+      send: packet => inbox.push(packet),
+      fail: error => inbox.dispose(error as Error),
+    });
+    producer.start();
+    let previous: ImageBitmap | undefined;
+    for (const [index, key] of keys.entries()) {
+      const packet = await inbox.take(index);
+      carry.bind(packet);
+      const raster = packet.frames.m;
+      if (key) {
+        expect(raster?.frame).toBe(index);
+        if (key === keys[index - 1]) expect(raster?.bitmap).toBe(previous);
+        else expect(raster?.bitmap).not.toBe(previous);
+        expect(raster?.bitmap.close).not.toHaveBeenCalled();
+        previous = raster?.bitmap;
+      } else expect(raster).toBeUndefined();
+      carry.release(packet);
+      if (key && key !== keys[index + 1]) expect(previous?.close).toHaveBeenCalledOnce();
+      producer.release(index);
+    }
+    carry.dispose();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("closes a held raster once if the export stops between frames", () => {
+    const carry = new MotifCarry();
+    const image = bitmap();
+    carry.release({ index: 0, frames: { m: { frame: 0, bitmap: image } }, retain: ["m"] });
+    expect(image.close).not.toHaveBeenCalled();
+    carry.dispose();
+    carry.dispose();
+    expect(image.close).toHaveBeenCalledOnce();
+  });
 });
